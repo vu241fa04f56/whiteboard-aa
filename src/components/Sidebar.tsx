@@ -12,7 +12,9 @@ import {
   MoreVertical,
   X,
   Check,
-  Grid
+  Grid,
+  Cloud,
+  FolderOpen,
 } from 'lucide-react';
 import { NotebookData, SectionData, PageData } from '../types';
 
@@ -34,6 +36,7 @@ interface SidebarProps {
   onDeletePage: (sectionId: string, pageId: string) => void;
   onOpenImportPdfModal: () => void;
   onOpenPageManager: () => void;
+  onOpenDriveModal?: () => void;
   isOpen: boolean;
   onClose: () => void;
 }
@@ -66,6 +69,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onDeletePage,
   onOpenImportPdfModal,
   onOpenPageManager,
+  onOpenDriveModal,
   isOpen,
   onClose,
 }) => {
@@ -127,9 +131,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <div
-      className={`fixed inset-y-0 left-0 z-40 w-80 bg-slate-900 text-slate-100 flex flex-col border-r border-slate-800 transition-transform duration-200 transform ${
-        isOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
-      } md:relative md:z-auto`}
+      className={`fixed md:relative inset-y-0 left-0 z-40 bg-slate-900 text-slate-100 flex flex-col border-r border-slate-800 transition-all duration-200 ease-in-out shrink-0 ${
+        isOpen
+          ? 'w-80 opacity-100 translate-x-0'
+          : 'w-0 opacity-0 -translate-x-full overflow-hidden border-r-0 pointer-events-none'
+      }`}
     >
       {/* Header: Notebook Selection & Actions */}
       <div className="p-3 border-b border-slate-800 flex items-center justify-between gap-1">
@@ -212,6 +218,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Trash2 className="w-4 h-4" />
             </button>
 
+            {/* Open Drive Notebooks */}
+            {onOpenDriveModal && (
+              <button
+                onClick={onOpenDriveModal}
+                className="p-1.5 text-blue-400 hover:text-blue-300 hover:bg-slate-800 rounded-lg transition-colors"
+                title="Open Saved Notebook from Google Drive"
+              >
+                <Cloud className="w-4 h-4" />
+              </button>
+            )}
+
             {/* Add New Notebook Button */}
             <button
               onClick={() => {
@@ -223,6 +240,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <Plus className="w-4 h-4" />
             </button>
+
+
           </div>
         )}
       </div>

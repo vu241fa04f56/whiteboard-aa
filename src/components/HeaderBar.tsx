@@ -21,6 +21,11 @@ import {
   CloudCheck,
   CloudUpload,
   Eye,
+  FolderOpen,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelTopClose,
+  PanelTopOpen,
 } from 'lucide-react';
 import { ViewMode, NotebookData, SectionData, PageData } from '../types';
 import { GoogleUser } from '../contexts/AuthContext';
@@ -39,6 +44,7 @@ interface HeaderBarProps {
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  isSidebarOpen?: boolean;
   onToggleSidebar: () => void;
   onOpenImportPdfModal: () => void;
   onOpenPageManager: () => void;
@@ -52,7 +58,12 @@ interface HeaderBarProps {
   onLogout?: () => void;
   driveSyncStatus?: 'idle' | 'saving' | 'saved' | 'error';
   onSaveToDrive?: () => void;
+  onOpenDriveModal?: () => void;
   isReadOnly?: boolean;
+  isUpperPanelHidden?: boolean;
+  onToggleUpperPanel?: () => void;
+  onHideBothPanels?: () => void;
+  onShowBothPanels?: () => void;
 }
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
@@ -67,6 +78,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   canRedo,
   onUndo,
   onRedo,
+  isSidebarOpen = true,
   onToggleSidebar,
   onOpenImportPdfModal,
   onOpenPageManager,
@@ -79,7 +91,12 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onLogout,
   driveSyncStatus = 'idle',
   onSaveToDrive,
+  onOpenDriveModal,
   isReadOnly,
+  isUpperPanelHidden,
+  onToggleUpperPanel,
+  onHideBothPanels,
+  onShowBothPanels,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -95,16 +112,45 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   }, []);
 
   return (
-    <header className="h-13 bg-purple-900 dark:bg-slate-950 text-white px-3 flex items-center justify-between border-b border-purple-800 dark:border-slate-800 select-none shadow-md">
-      {/* Left: Sidebar Toggle & Breadcrumbs */}
+    <header className="h-10.5 bg-gradient-to-b from-purple-900 via-purple-950 to-purple-950 dark:from-slate-900 dark:via-slate-950 dark:to-slate-950 text-white px-3 flex items-center justify-between border-b border-purple-800/80 dark:border-slate-800 select-none shadow-md relative z-40">
+      {/* Left: Sidebar Toggle Icon Button & Breadcrumbs */}
       <div className="flex items-center space-x-2 truncate">
-        <button
-          onClick={onToggleSidebar}
-          className="p-1.5 hover:bg-purple-800 dark:hover:bg-slate-800 rounded-lg text-purple-200 transition-colors"
-          title="Toggle Navigation Sidebar"
-        >
-          <Menu className="w-5 h-5" />
-        </button>
+        {/* Sleek 3D Toggle Buttons */}
+        <div className="flex items-center space-x-1">
+          <button
+            onClick={onToggleSidebar}
+            className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition-all border active:translate-y-[1px] ${
+              isSidebarOpen
+                ? 'bg-gradient-to-b from-purple-800 to-purple-900 hover:from-purple-700 hover:to-purple-800 text-purple-100 border-purple-600/80 shadow-[0_2px_4px_rgba(0,0,0,0.3),inset_0_1px_0_rgba(255,255,255,0.2)]'
+                : 'bg-gradient-to-b from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 border-amber-300 shadow-[0_2px_5px_rgba(245,158,11,0.4),inset_0_1px_0_rgba(255,255,255,0.4)] animate-pulse'
+            }`}
+            title={isSidebarOpen ? "Remove / Collapse Left Section (Ctrl+\\)" : "Bring Back Left Section (Ctrl+\\)"}
+          >
+            {isSidebarOpen ? (
+              <>
+                <PanelLeftClose className="w-4 h-4 text-purple-200" />
+                <span className="hidden sm:inline text-[11px] font-semibold">Hide Side Panel</span>
+              </>
+            ) : (
+              <>
+                <PanelLeftOpen className="w-4 h-4 text-slate-950" />
+                <span className="inline text-[11px] font-extrabold">Show Side Panel</span>
+              </>
+            )}
+          </button>
+
+          {/* Button to remove BOTH side & upper panels simultaneously */}
+          {onHideBothPanels && (
+            <button
+              onClick={onHideBothPanels}
+              className="flex items-center space-x-1 px-2.5 py-1 rounded-lg text-xs font-bold transition-all border border-purple-600/80 bg-gradient-to-b from-purple-900 to-purple-950 hover:from-purple-800 hover:to-purple-900 text-purple-200 shadow-sm active:translate-y-[1px]"
+              title="Hide side panel and upper panel simultaneously (Ctrl+Shift+H)"
+            >
+              <Maximize2 className="w-3.5 h-3.5 text-amber-300" />
+              <span className="hidden md:inline text-[11px]">Hide Both Panels</span>
+            </button>
+          )}
+        </div>
 
         <div className="hidden sm:flex items-center space-x-1.5 text-xs font-medium text-purple-200 dark:text-slate-300 truncate">
           <span className="font-bold text-white flex items-center space-x-1">
@@ -133,33 +179,33 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
       </div>
 
-      {/* Middle: Undo/Redo + Zoom Controls */}
+      {/* Middle: Undo/Redo + Zoom Controls (Compact 3D Buttons) */}
       <div className="flex items-center space-x-2">
         {/* Undo / Redo */}
-        <div className="flex items-center bg-purple-950/60 dark:bg-slate-900 border border-purple-800/80 dark:border-slate-800 rounded-lg p-0.5">
+        <div className="flex items-center bg-purple-950/80 dark:bg-slate-900 border border-purple-800/80 dark:border-slate-800 rounded-lg p-0.5 shadow-inner">
           <button
             onClick={onUndo}
             disabled={!canUndo}
-            className="p-1 hover:bg-purple-800 dark:hover:bg-slate-800 disabled:opacity-30 rounded text-purple-100 transition-colors"
+            className="p-1 hover:bg-purple-800 dark:hover:bg-slate-800 disabled:opacity-30 rounded text-purple-100 transition-all active:scale-95"
             title="Undo (Ctrl+Z)"
           >
-            <Undo2 className="w-4 h-4" />
+            <Undo2 className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={onRedo}
             disabled={!canRedo}
-            className="p-1 hover:bg-purple-800 dark:hover:bg-slate-800 disabled:opacity-30 rounded text-purple-100 transition-colors"
+            className="p-1 hover:bg-purple-800 dark:hover:bg-slate-800 disabled:opacity-30 rounded text-purple-100 transition-all active:scale-95"
             title="Redo (Ctrl+Y)"
           >
-            <Redo2 className="w-4 h-4" />
+            <Redo2 className="w-3.5 h-3.5" />
           </button>
         </div>
 
         {/* Zoom Controls */}
-        <div className="flex items-center space-x-1 bg-purple-950/60 dark:bg-slate-900 border border-purple-800/80 dark:border-slate-800 rounded-lg px-2 py-0.5 text-xs">
+        <div className="flex items-center space-x-1 bg-purple-950/80 dark:bg-slate-900 border border-purple-800/80 dark:border-slate-800 rounded-lg px-2 py-0.5 text-xs shadow-inner">
           <button
             onClick={onZoomOut}
-            className="p-1 hover:bg-purple-800 rounded text-purple-200"
+            className="p-0.5 hover:bg-purple-800 rounded text-purple-200 active:scale-95 transition-transform"
             title="Zoom Out"
           >
             <ZoomOut className="w-3.5 h-3.5" />
@@ -173,7 +219,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           </button>
           <button
             onClick={onZoomIn}
-            className="p-1 hover:bg-purple-800 rounded text-purple-200"
+            className="p-0.5 hover:bg-purple-800 rounded text-purple-200 active:scale-95 transition-transform"
             title="Zoom In"
           >
             <ZoomIn className="w-3.5 h-3.5" />
@@ -181,37 +227,37 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
       </div>
 
-      {/* Right: Quick Action Buttons */}
+      {/* Right: Quick Action Buttons (Compact 3D Styling) */}
       <div className="flex items-center space-x-1.5">
         {/* Read / Projector Mode Button */}
         {onToggleReadMode && (
           <button
             onClick={onToggleReadMode}
-            className="flex items-center space-x-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold transition-all shadow-xs"
+            className="flex items-center space-x-1 px-2.5 py-1 bg-gradient-to-b from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 border border-indigo-400/50 text-white rounded-lg text-xs font-bold transition-all shadow-[0_2px_4px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.2)] active:translate-y-[1px]"
             title="Read / Projector Mode (Hide and lock toolbars for projector presentation)"
           >
             <Tv className="w-3.5 h-3.5 text-amber-300 animate-pulse" />
-            <span>Read Mode</span>
+            <span className="hidden md:inline">Read Mode</span>
           </button>
         )}
 
-        {/* Inserter / Organizer Button */}
+        {/* Inserter / Page Manager Button */}
         <button
           onClick={onOpenPageManager}
-          className="flex items-center space-x-1 px-2.5 py-1.5 bg-purple-800/80 hover:bg-purple-700 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-lg text-xs font-semibold text-white transition-all shadow-xs"
+          className="flex items-center space-x-1 px-2.5 py-1 bg-gradient-to-b from-purple-800 to-purple-900 hover:from-purple-700 hover:to-purple-800 border border-purple-600/60 rounded-lg text-xs font-semibold text-white transition-all shadow-[0_2px_4px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.2)] active:translate-y-[1px]"
           title="Insert Pages between existing ones"
         >
-          <Plus className="w-3.5 h-3.5" />
+          <Plus className="w-3 h-3" />
           <span className="hidden lg:inline">Insert Page</span>
         </button>
 
         {/* PDF Import */}
         <button
           onClick={onOpenImportPdfModal}
-          className="flex items-center space-x-1 px-2.5 py-1.5 bg-purple-700 hover:bg-purple-600 rounded-lg text-xs font-semibold text-white transition-all shadow-xs"
+          className="flex items-center space-x-1 px-2.5 py-1 bg-gradient-to-b from-purple-700 to-purple-800 hover:from-purple-600 hover:to-purple-700 border border-purple-500/60 rounded-lg text-xs font-semibold text-white transition-all shadow-[0_2px_4px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.2)] active:translate-y-[1px]"
           title="Put / Import PDF"
         >
-          <FileUp className="w-3.5 h-3.5" />
+          <FileUp className="w-3 h-3" />
           <span className="hidden sm:inline">Import PDF</span>
         </button>
 
@@ -219,79 +265,104 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         {onOpenShareModal && (
           <button
             onClick={onOpenShareModal}
-            className="flex items-center space-x-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold transition-all shadow-xs"
+            className="flex items-center space-x-1 px-2.5 py-1 bg-gradient-to-b from-emerald-600 to-emerald-700 hover:from-emerald-500 hover:to-emerald-600 border border-emerald-400/60 text-white rounded-lg text-xs font-bold transition-all shadow-[0_2px_4px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.2)] active:translate-y-[1px]"
             title="Share Notebook (Generate view-only link)"
           >
-            <Share2 className="w-3.5 h-3.5" />
+            <Share2 className="w-3 h-3" />
             <span className="hidden sm:inline">Share</span>
           </button>
         )}
 
-        {/* Google Drive Colab-style Save Button */}
+        {/* Google Drive Save Button */}
         {!(user?.isGuest || user?.id === 'usr_guest' || user?.credential === 'guest_token') && onSaveToDrive && (
-          <button
-            onClick={onSaveToDrive}
-            disabled={driveSyncStatus === 'saving'}
-            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-xs ${
-              driveSyncStatus === 'saving'
-                ? 'bg-blue-800 text-blue-200 cursor-wait'
-                : driveSyncStatus === 'saved'
-                ? 'bg-blue-600/90 hover:bg-blue-500 text-white'
-                : driveSyncStatus === 'error'
-                ? 'bg-red-800 text-white hover:bg-red-700'
-                : 'bg-blue-700 hover:bg-blue-600 text-white'
-            }`}
-            title="Save Notebook into Google Drive account (Colab-style)"
-          >
-            {driveSyncStatus === 'saving' ? (
-              <>
-                <CloudUpload className="w-3.5 h-3.5 animate-bounce" />
-                <span className="hidden sm:inline">Syncing...</span>
-              </>
-            ) : driveSyncStatus === 'saved' ? (
-              <>
-                <CloudCheck className="w-3.5 h-3.5 text-emerald-300" />
-                <span className="hidden sm:inline">Saved to Drive</span>
-              </>
-            ) : (
-              <>
-                <Cloud className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Save to Drive</span>
-              </>
+          <div className="flex items-center space-x-1">
+            <button
+              onClick={onSaveToDrive}
+              disabled={driveSyncStatus === 'saving'}
+              className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg text-xs font-bold transition-all border active:translate-y-[1px] ${
+                driveSyncStatus === 'saving'
+                  ? 'bg-blue-800 text-blue-200 cursor-wait border-blue-600'
+                  : driveSyncStatus === 'saved'
+                  ? 'bg-gradient-to-b from-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-600 border-blue-400/60 text-white'
+                  : driveSyncStatus === 'error'
+                  ? 'bg-gradient-to-b from-red-700 to-red-800 text-white border-red-500'
+                  : 'bg-gradient-to-b from-blue-700 to-blue-800 hover:from-blue-600 hover:to-blue-700 border-blue-500/60 text-white'
+              } shadow-[0_2px_4px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.2)]`}
+              title="Save Notebook into Google Drive account (Colab-style)"
+            >
+              {driveSyncStatus === 'saving' ? (
+                <>
+                  <CloudUpload className="w-3.5 h-3.5 animate-bounce" />
+                  <span className="hidden sm:inline">Syncing...</span>
+                </>
+              ) : driveSyncStatus === 'saved' ? (
+                <>
+                  <CloudCheck className="w-3.5 h-3.5 text-emerald-300" />
+                  <span className="hidden sm:inline">Saved</span>
+                </>
+              ) : (
+                <>
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Save</span>
+                </>
+              )}
+            </button>
+
+            {onOpenDriveModal && (
+              <button
+                onClick={onOpenDriveModal}
+                className="flex items-center space-x-1 px-2 py-1 bg-gradient-to-b from-blue-900 to-blue-950 hover:from-blue-800 hover:to-blue-900 text-blue-200 border border-blue-600/50 rounded-lg text-xs font-bold transition-all shadow-[0_2px_4px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.15)] active:translate-y-[1px]"
+                title="Open saved notebook from Google Drive"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-blue-300" />
+                <span className="hidden lg:inline">Open</span>
+              </button>
             )}
+          </div>
+        )}
+
+        {/* Hide Upper Panel Button */}
+        {onToggleUpperPanel && (
+          <button
+            onClick={onToggleUpperPanel}
+            className="flex items-center space-x-1 px-2.5 py-1 bg-gradient-to-b from-purple-800 to-purple-950 hover:from-purple-700 hover:to-purple-900 border border-purple-500/60 text-purple-100 hover:text-white rounded-lg text-xs font-bold transition-all shadow-[0_2px_4px_rgba(0,0,0,0.3),inset_0_1px_0_rgba(255,255,255,0.2)] active:translate-y-[1px]"
+            title="Hide Upper Panel / Collapse Header & Ribbon (Ctrl+Shift+U)"
+          >
+            <PanelTopClose className="w-3.5 h-3.5 text-purple-300" />
+            <span className="hidden sm:inline">Hide Top Panel</span>
           </button>
         )}
 
         {/* Download / Export */}
         <button
           onClick={onOpenExportModal}
-          className="flex items-center space-x-1 px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-bold transition-all shadow-xs"
+          className="flex items-center space-x-1 px-2.5 py-1 bg-gradient-to-b from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 border border-amber-200 text-slate-950 rounded-lg text-xs font-extrabold transition-all shadow-[0_2px_4px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.4)] active:translate-y-[1px]"
           title="Download / Export to Local Storage"
         >
           <Download className="w-3.5 h-3.5" />
-          <span className="hidden md:inline">Download</span>
+          <span className="hidden md:inline">Export</span>
         </button>
 
         {user && onLogout && (
           <div className="relative" ref={menuRef}>
             <button
               onClick={() => setMenuOpen((o) => !o)}
-              className="flex items-center space-x-2 pl-1 pr-2 py-1 rounded-full hover:bg-purple-800 dark:hover:bg-slate-800 transition-colors"
+              className="flex items-center space-x-1.5 pl-1 pr-1.5 py-0.5 rounded-full hover:bg-purple-800/80 dark:hover:bg-slate-800 transition-colors border border-purple-700/50"
               title={user.email}
             >
               {user.picture ? (
                 <img
                   src={user.picture}
                   alt={user.name}
-                  className="w-7 h-7 rounded-full border border-purple-600/50 object-cover"
+                  className="w-6 h-6 rounded-full border border-purple-400/50 object-cover"
                   referrerPolicy="no-referrer"
                 />
               ) : (
-                <div className="w-7 h-7 rounded-full bg-purple-600 flex items-center justify-center text-xs font-bold">
+                <div className="w-6 h-6 rounded-full bg-purple-600 flex items-center justify-center text-[10px] font-bold">
                   {user.name.charAt(0).toUpperCase()}
                 </div>
               )}
-              <span className="hidden sm:inline text-xs font-medium text-purple-100 max-w-[100px] truncate">
+              <span className="hidden sm:inline text-[11px] font-medium text-purple-100 max-w-[80px] truncate">
                 {user.givenName || user.name.split(" ")[0]}
               </span>
             </button>
@@ -341,3 +412,4 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     </header>
   );
 };
+

@@ -5,6 +5,7 @@ export interface DriveNotebookFile {
   name: string;
   modifiedTime: string;
   webViewLink?: string;
+  pdfWebViewLink?: string;
 }
 
 export interface SavedNotebookPayload {
@@ -12,11 +13,29 @@ export interface SavedNotebookPayload {
   notebook: NotebookData;
   sections: SectionData[];
   savedAt: number;
+  pdfBuffersMap?: {
+    [pdfId: string]: {
+      filename: string;
+      base64: string;
+      pageCount: number;
+    };
+  };
 }
 
 const DRIVE_FOLDER_NAME = 'OneNote PDF Studio';
 
-/**
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  let binary = '';
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.byteLength;
+  const CHUNK_SIZE = 0x8000; // 32KB chunks
+  for (let i = 0; i < len; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, i + CHUNK_SIZE);
+    binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
+  }
+  return btoa(binary);
+}
+
 /**
  * Finds or creates the "OneNote PDF Studio" folder in user's Google Drive root
  */
@@ -169,7 +188,8 @@ export async function saveNotebookToGoogleDrive(
   accessToken: string,
   notebook: NotebookData,
   sections: SectionData[],
-  pdfBlob?: Blob
+  pdfBlob?: Blob,
+  getPdfBufferFn?: (id: string) => Promise<{ filename: string; data: ArrayBuffer; pageCount: number } | undefined>
 ): Promise<{ success: boolean; fileId?: string; pdfFileId?: string; webViewLink?: string; error?: string }> {
   try {
     const folderId = await getOrCreateAppFolder(accessToken);
@@ -192,13 +212,49 @@ export async function saveNotebookToGoogleDrive(
       }
     }
 
-    // 2. Upload/Update JSON notebook payload
+    // 2. Gather PDF background buffers if available
+    let pdfBuffersMap: SavedNotebookPayload['pdfBuffersMap'] = undefined;
+    if (getPdfBufferFn) {
+      const map: NonNullable<SavedNotebookPayload['pdfBuffersMap']> = {};
+      const pdfIds = new Set<string>();
+      for (const sec of sections) {
+        if (sec.pages) {
+          for (const page of sec.pages) {
+            if (page.pdfId) {
+              pdfIds.add(page.pdfId);
+            }
+          }
+        }
+      }
+
+      for (const pdfId of Array.from(pdfIds)) {
+        try {
+          const item = await getPdfBufferFn(pdfId);
+          if (item && item.data) {
+            map[pdfId] = {
+              filename: item.filename,
+              base64: arrayBufferToBase64(item.data),
+              pageCount: item.pageCount,
+            };
+          }
+        } catch (e) {
+          console.warn('[GoogleDrive] Could not bundle pdfBuffer for pdfId:', pdfId, e);
+        }
+      }
+
+      if (Object.keys(map).length > 0) {
+        pdfBuffersMap = map;
+      }
+    }
+
+    // 3. Upload/Update JSON notebook payload
     const fileName = `${cleanTitle}_${notebook.id}.onenote.json`;
     const payload: SavedNotebookPayload = {
       version: 1,
       notebook,
       sections,
       savedAt: Date.now(),
+      pdfBuffersMap,
     };
     const contentString = JSON.stringify(payload, null, 2);
 
@@ -291,7 +347,7 @@ export async function listNotebooksFromDrive(accessToken: string): Promise<Drive
     if (!folderId) return [];
 
     const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
-      `'${folderId}' in parents and name contains '.onenote.json' and trashed=false`
+      `'${folderId}' in parents and trashed=false`
     )}&fields=files(id,name,modifiedTime,webViewLink)&orderBy=modifiedTime desc`;
 
     const res = await fetch(searchUrl, {
@@ -301,7 +357,30 @@ export async function listNotebooksFromDrive(accessToken: string): Promise<Drive
     if (!res.ok) return [];
 
     const data = await res.json();
-    return data.files || [];
+    const allFiles: any[] = data.files || [];
+
+    const jsonFiles = allFiles.filter((f) => f.name.includes('.onenote.json'));
+    const pdfMap = new Map<string, string>(); // cleanTitle -> pdf webViewLink
+
+    for (const f of allFiles) {
+      if (f.name.endsWith('.pdf')) {
+        const titleWithoutPdf = f.name.replace(/\.pdf$/i, '');
+        pdfMap.set(titleWithoutPdf, f.webViewLink);
+      }
+    }
+
+    return jsonFiles.map((f) => {
+      const cleanTitle = f.name
+        .replace(/_[a-zA-Z0-9_-]+\.onenote\.json$/, '')
+        .replace(/\.onenote\.json$/, '');
+      return {
+        id: f.id,
+        name: f.name,
+        modifiedTime: f.modifiedTime,
+        webViewLink: f.webViewLink,
+        pdfWebViewLink: pdfMap.get(cleanTitle),
+      };
+    });
   } catch (err) {
     console.error('[GoogleDrive] Error listing notebooks:', err);
     return [];
@@ -330,3 +409,78 @@ export async function loadNotebookFromDrive(
     return null;
   }
 }
+
+export interface DrivePdfFile {
+  id: string;
+  name: string;
+  modifiedTime: string;
+  size?: number;
+  webViewLink?: string;
+}
+
+/**
+ * Searches and lists PDF files from user's Google Drive account
+ */
+export async function listPdfFilesFromDrive(
+  accessToken: string,
+  searchQuery?: string
+): Promise<DrivePdfFile[]> {
+  try {
+    let q = "mimeType='application/pdf' and trashed=false";
+    if (searchQuery && searchQuery.trim().length > 0) {
+      const cleanQuery = searchQuery.trim().replace(/'/g, "\\'");
+      q += ` and name contains '${cleanQuery}'`;
+    }
+
+    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+      q
+    )}&fields=files(id,name,modifiedTime,size,webViewLink)&orderBy=modifiedTime desc&pageSize=50`;
+
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!res.ok) {
+      console.warn('[GoogleDrive] Failed to list PDFs from Drive:', await res.text());
+      return [];
+    }
+
+    const data = await res.json();
+    return (data.files || []).map((f: any) => ({
+      id: f.id,
+      name: f.name,
+      modifiedTime: f.modifiedTime,
+      size: f.size ? parseInt(f.size, 10) : undefined,
+      webViewLink: f.webViewLink,
+    }));
+  } catch (err) {
+    console.error('[GoogleDrive] Error listing PDF files:', err);
+    return [];
+  }
+}
+
+/**
+ * Downloads binary ArrayBuffer of a PDF file from Google Drive by fileId
+ */
+export async function downloadPdfFromDrive(
+  accessToken: string,
+  fileId: string
+): Promise<ArrayBuffer | null> {
+  try {
+    const downloadUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+    const res = await fetch(downloadUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!res.ok) {
+      console.error('[GoogleDrive] Failed downloading PDF bytes:', await res.text());
+      return null;
+    }
+
+    return await res.arrayBuffer();
+  } catch (err) {
+    console.error('[GoogleDrive] Error downloading PDF from Drive:', err);
+    return null;
+  }
+}
+

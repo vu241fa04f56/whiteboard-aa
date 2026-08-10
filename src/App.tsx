@@ -30,10 +30,11 @@ import { PageManagerModal } from './components/PageManagerModal';
 import { ImportPdfModal } from './components/ImportPdfModal';
 import { ExportModal } from './components/ExportModal';
 import { ShareModal } from './components/ShareModal';
+import { DriveOpenModal } from './components/DriveOpenModal';
 import { decodeSharePayload } from './lib/shareUtils';
-import { saveNotebookToGoogleDrive } from './lib/googleDrive';
+import { saveNotebookToGoogleDrive, SavedNotebookPayload, loadNotebookFromDrive } from './lib/googleDrive';
 import { generateAnnotatedPdf } from './lib/pdfUtils';
-import { Tv, ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut, Loader2, Eye, CloudCheck, Download } from 'lucide-react';
+import { Tv, ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut, Loader2, Eye, CloudCheck, Download, PanelLeftOpen, PanelLeftClose, PanelTopOpen, PanelTopClose, Maximize2 } from 'lucide-react';
 import { useAuth } from './contexts/AuthContext';
 import { LoginPage } from './components/LoginPage';
 
@@ -50,11 +51,13 @@ export default function App() {
 
   // Shared Link & Drive Sync State
   const [showShareModal, setShowShareModal] = useState<boolean>(false);
+  const [showDriveOpenModal, setShowDriveOpenModal] = useState<boolean>(false);
   const [isSharedViewOnly, setIsSharedViewOnly] = useState<boolean>(false);
   const [driveSyncStatus, setDriveSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 
   // UI Views & Modals
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isUpperPanelHidden, setIsUpperPanelHidden] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<ViewMode>('continuous');
   const [zoomScale, setZoomScale] = useState(1.0);
 
@@ -141,6 +144,93 @@ export default function App() {
     initDB();
   }, []);
 
+  // Request Google OAuth Drive Token helper
+  const promptForDriveToken = useCallback(
+    (onSuccess?: (token: string) => void) => {
+      if ((window as any).google?.accounts?.oauth2) {
+        const client = (window as any).google.accounts.oauth2.initTokenClient({
+          client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID,
+          scope: 'https://www.googleapis.com/auth/drive.file',
+          callback: async (res: any) => {
+            if (res.access_token) {
+              setDriveToken(res.access_token);
+              if (onSuccess) onSuccess(res.access_token);
+            }
+          },
+        });
+        client.requestAccessToken();
+      } else {
+        alert('Google OAuth library is still initializing. Please try again in a moment.');
+      }
+    },
+    [setDriveToken]
+  );
+
+  // Hide and show both panels simultaneously
+  const handleHideBothPanels = useCallback(() => {
+    setIsSidebarOpen(false);
+    setIsUpperPanelHidden(true);
+  }, []);
+
+  const handleShowBothPanels = useCallback(() => {
+    setIsSidebarOpen(true);
+    setIsUpperPanelHidden(false);
+  }, []);
+
+  // Keyboard shortcut Ctrl+Shift+H to toggle both panels simultaneously
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        if (!isSidebarOpen && isUpperPanelHidden) {
+          handleShowBothPanels();
+        } else {
+          handleHideBothPanels();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isSidebarOpen, isUpperPanelHidden, handleHideBothPanels, handleShowBothPanels]);
+
+  // Load notebook payload from Drive or local file
+  const handleLoadNotebookPayload = useCallback(
+    async (payload: SavedNotebookPayload) => {
+      if (!payload || !payload.notebook) return;
+
+      // Save notebook to IndexedDB
+      await saveNotebook(payload.notebook);
+
+      // Save sections to IndexedDB
+      if (payload.sections && payload.sections.length > 0) {
+        for (const sec of payload.sections) {
+          await saveSection(sec);
+        }
+      }
+
+      // Update state
+      setNotebooks((prev) => {
+        const filtered = prev.filter((n) => n.id !== payload.notebook.id);
+        return [payload.notebook, ...filtered];
+      });
+
+      setSections((prev) => {
+        const incomingIds = new Set(payload.sections.map((s) => s.id));
+        const remaining = prev.filter((s) => !incomingIds.has(s.id));
+        return [...payload.sections, ...remaining];
+      });
+
+      setActiveNotebookId(payload.notebook.id);
+      if (payload.sections.length > 0) {
+        setActiveSectionId(payload.sections[0].id);
+        if (payload.sections[0].pages && payload.sections[0].pages.length > 0) {
+          setActivePageId(payload.sections[0].pages[0].id);
+        }
+      }
+    },
+    []
+  );
+
   // Save active notebook into user's Google Drive (Colab-style visible PDF + notebook backup)
   const handleSaveToDrive = useCallback(async () => {
     const currentNotebook = notebooks.find((n) => n.id === activeNotebookId);
@@ -159,16 +249,22 @@ export default function App() {
             return item ? item.data : null;
           }
         );
-        const result = await saveNotebookToGoogleDrive(token, currentNotebook, matchingSections, pdfBlob);
+        const result = await saveNotebookToGoogleDrive(
+          token,
+          currentNotebook,
+          matchingSections,
+          pdfBlob,
+          getPdfBuffer
+        );
         if (result.success) {
           setDriveSyncStatus('saved');
           if (result.webViewLink) {
             window.open(result.webViewLink, '_blank');
           }
-          setTimeout(() => setDriveSyncStatus('idle'), 3500);
+          setTimeout(() => setDriveSyncStatus('idle'), 4000);
         } else {
           setDriveSyncStatus('error');
-          alert(`Google Drive upload failed: ${result.error || 'Unknown error'}`);
+          alert(`Google Drive save failed: ${result.error || 'Unknown error'}`);
         }
       } catch (err) {
         console.error('[App] Error saving PDF to Drive:', err);
@@ -176,28 +272,15 @@ export default function App() {
       }
     };
 
-    // If no token yet, prompt user with Google OAuth Token Client
     if (!driveToken) {
-      if ((window as any).google?.accounts?.oauth2) {
-        const client = (window as any).google.accounts.oauth2.initTokenClient({
-          client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID,
-          scope: 'https://www.googleapis.com/auth/drive.file',
-          callback: async (res: any) => {
-            if (res.access_token) {
-              setDriveToken(res.access_token);
-              await performUpload(res.access_token);
-            }
-          },
-        });
-        client.requestAccessToken();
-        return;
-      }
+      promptForDriveToken((token) => performUpload(token));
+      return;
     }
 
     if (driveToken) {
       await performUpload(driveToken);
     }
-  }, [notebooks, activeNotebookId, sections, driveToken, setDriveToken]);
+  }, [notebooks, activeNotebookId, sections, driveToken, promptForDriveToken]);
 
   // Import shared read-only notebook clone into user's local workspace
   const handleImportSharedCopy = async () => {
@@ -774,7 +857,7 @@ export default function App() {
       )}
 
       {/* Top Header Navigation */}
-      {!isReadMode && (
+      {!isReadMode && !isUpperPanelHidden && (
         <HeaderBar
           notebook={activeNotebook}
           section={activeSection}
@@ -789,7 +872,12 @@ export default function App() {
           canRedo={canRedo}
           onUndo={handleUndo}
           onRedo={handleRedo}
+          isSidebarOpen={isSidebarOpen}
           onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+          isUpperPanelHidden={isUpperPanelHidden}
+          onToggleUpperPanel={() => setIsUpperPanelHidden((prev) => !prev)}
+          onHideBothPanels={handleHideBothPanels}
+          onShowBothPanels={handleShowBothPanels}
           onOpenImportPdfModal={() => {
             setImportTargetInsertIndex(undefined);
             setShowImportPdfModal(true);
@@ -807,6 +895,7 @@ export default function App() {
           onLogout={logout}
           onOpenShareModal={() => setShowShareModal(true)}
           onSaveToDrive={user?.isGuest || user?.id === 'usr_guest' || user?.credential === 'guest_token' ? undefined : handleSaveToDrive}
+          onOpenDriveModal={() => setShowDriveOpenModal(true)}
           driveSyncStatus={driveSyncStatus}
           isReadOnly={isSharedViewOnly}
         />
@@ -844,6 +933,10 @@ export default function App() {
           onInsertTable={handleInsertTable}
           onInsertImage={handleInsertImage}
           onToggleReadMode={() => setIsReadMode(true)}
+          isUpperPanelHidden={isUpperPanelHidden}
+          onToggleUpperPanel={() => setIsUpperPanelHidden((prev) => !prev)}
+          onHideBothPanels={handleHideBothPanels}
+          onShowBothPanels={handleShowBothPanels}
         />
       )}
 
@@ -890,6 +983,7 @@ export default function App() {
               setShowImportPdfModal(true);
             }}
             onOpenPageManager={() => setShowPageManager(true)}
+            onOpenDriveModal={() => setShowDriveOpenModal(true)}
             isOpen={isSidebarOpen}
             onClose={() => setIsSidebarOpen(false)}
           />
@@ -897,6 +991,80 @@ export default function App() {
 
         {/* Central Workspace Canvas View */}
         <main className="flex-1 bg-slate-200 dark:bg-slate-900 overflow-auto relative scrollbar-thin">
+          {/* Floating Panel Restore Bar (Visible when side or upper panel is hidden) */}
+          {!isReadMode && (!isSidebarOpen || isUpperPanelHidden) && (
+            <div className="sticky top-3 left-4 z-40 inline-flex items-center space-x-1.5 bg-slate-900/90 dark:bg-slate-950/95 backdrop-blur-md border border-slate-700/80 text-white rounded-2xl p-1.5 shadow-2xl animate-in fade-in zoom-in-95 select-none pointer-events-auto ml-4 mt-3">
+              {/* If Both Are Hidden */}
+              {!isSidebarOpen && isUpperPanelHidden && (
+                <button
+                  onClick={handleShowBothPanels}
+                  className="flex items-center space-x-1.5 px-3 py-1 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-extrabold text-xs rounded-xl shadow-md border border-amber-300 transition-all active:scale-95"
+                  title="Restore both side panel and upper header panel simultaneously"
+                >
+                  <Eye className="w-3.5 h-3.5 text-slate-950" />
+                  <span>Show Both Panels</span>
+                </button>
+              )}
+
+              {/* Toggle Side Panel */}
+              <button
+                onClick={() => setIsSidebarOpen(!isSidebarOpen)}
+                className={`flex items-center space-x-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all border active:scale-95 ${
+                  !isSidebarOpen
+                    ? 'bg-purple-800 hover:bg-purple-700 text-purple-100 border-purple-500'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                }`}
+                title={isSidebarOpen ? 'Hide Side Panel' : 'Show Side Panel'}
+              >
+                {!isSidebarOpen ? (
+                  <>
+                    <PanelLeftOpen className="w-3.5 h-3.5" />
+                    <span>Show Side</span>
+                  </>
+                ) : (
+                  <>
+                    <PanelLeftClose className="w-3.5 h-3.5" />
+                    <span>Hide Side</span>
+                  </>
+                )}
+              </button>
+
+              {/* Toggle Upper Panel */}
+              <button
+                onClick={() => setIsUpperPanelHidden(!isUpperPanelHidden)}
+                className={`flex items-center space-x-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all border active:scale-95 ${
+                  isUpperPanelHidden
+                    ? 'bg-purple-800 hover:bg-purple-700 text-purple-100 border-purple-500'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                }`}
+                title={isUpperPanelHidden ? 'Show Upper Panel' : 'Hide Upper Panel'}
+              >
+                {isUpperPanelHidden ? (
+                  <>
+                    <PanelTopOpen className="w-3.5 h-3.5" />
+                    <span>Show Top</span>
+                  </>
+                ) : (
+                  <>
+                    <PanelTopClose className="w-3.5 h-3.5" />
+                    <span>Hide Top</span>
+                  </>
+                )}
+              </button>
+
+              {/* Quick Hide Both if at least one is open */}
+              {(isSidebarOpen || !isUpperPanelHidden) && (
+                <button
+                  onClick={handleHideBothPanels}
+                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 rounded-xl text-xs font-bold transition-colors border border-slate-700 flex items-center space-x-1 active:scale-95"
+                  title="Hide both side and top panels simultaneously (Ctrl+Shift+H)"
+                >
+                  <Maximize2 className="w-3 h-3 text-amber-400" />
+                  <span>Hide Both</span>
+                </button>
+              )}
+            </div>
+          )}
           {activeSection && (
             <ContinuousDocumentView
               pages={activeSection.pages}
@@ -944,6 +1112,8 @@ export default function App() {
         }}
         onImportSuccess={handlePdfImportSuccess}
         targetInsertIndex={importTargetInsertIndex}
+        driveToken={driveToken}
+        onRequestDriveToken={() => promptForDriveToken()}
       />
 
       {/* Export / Download Modal */}
@@ -963,6 +1133,15 @@ export default function App() {
         onClose={() => setShowShareModal(false)}
         notebook={activeNotebook}
         sections={sections}
+      />
+
+      {/* Google Drive Open Notebook Modal (Colab-Style) */}
+      <DriveOpenModal
+        isOpen={showDriveOpenModal}
+        onClose={() => setShowDriveOpenModal(false)}
+        driveToken={driveToken}
+        onRequestDriveToken={() => promptForDriveToken()}
+        onLoadNotebookPayload={handleLoadNotebookPayload}
       />
     </div>
   );
