@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: whiteboard-aa
+    env: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: VITE_GOOGLE_CLIENT_ID
+        sync: false
