@@ -1,0 +1,969 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  NotebookData,
+  SectionData,
+  PageData,
+  ToolSettings,
+  ViewMode,
+  Annotation,
+  PaperTemplate,
+  TableAnnotation,
+  ImageAnnotation,
+} from './types';
+import {
+  seedInitialDataIfNeeded,
+  saveNotebook,
+  deleteNotebookFromDB,
+  saveSection,
+  deleteSectionFromDB,
+  saveSettings,
+  loadSettings,
+  getPdfBuffer
+} from './lib/db';
+import { Sidebar } from './components/Sidebar';
+import { HeaderBar } from './components/HeaderBar';
+import { StylusToolbar } from './components/StylusToolbar';
+import { CanvasWorkspace } from './components/CanvasWorkspace';
+import { ContinuousDocumentView } from './components/ContinuousDocumentView';
+import { GridOverview } from './components/GridOverview';
+import { PageManagerModal } from './components/PageManagerModal';
+import { ImportPdfModal } from './components/ImportPdfModal';
+import { ExportModal } from './components/ExportModal';
+import { ShareModal } from './components/ShareModal';
+import { decodeSharePayload } from './lib/shareUtils';
+import { saveNotebookToGoogleDrive } from './lib/googleDrive';
+import { generateAnnotatedPdf } from './lib/pdfUtils';
+import { Tv, ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut, Loader2, Eye, CloudCheck, Download } from 'lucide-react';
+import { useAuth } from './contexts/AuthContext';
+import { LoginPage } from './components/LoginPage';
+
+export default function App() {
+  const { isAuthenticated, isLoading, user, logout, driveToken, setDriveToken } = useAuth();
+
+  // Navigation & Data State
+  const [notebooks, setNotebooks] = useState<NotebookData[]>([]);
+  const [sections, setSections] = useState<SectionData[]>([]);
+  const [activeNotebookId, setActiveNotebookId] = useState<string>('');
+  const [activeSectionId, setActiveSectionId] = useState<string>('');
+  const [activePageId, setActivePageId] = useState<string>('');
+  const [isReadMode, setIsReadMode] = useState<boolean>(false);
+
+  // Shared Link & Drive Sync State
+  const [showShareModal, setShowShareModal] = useState<boolean>(false);
+  const [isSharedViewOnly, setIsSharedViewOnly] = useState<boolean>(false);
+  const [driveSyncStatus, setDriveSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+
+  // UI Views & Modals
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [viewMode, setViewMode] = useState<ViewMode>('continuous');
+  const [zoomScale, setZoomScale] = useState(1.0);
+
+  const [showPageManager, setShowPageManager] = useState(false);
+  const [showImportPdfModal, setShowImportPdfModal] = useState(false);
+  const [importTargetInsertIndex, setImportTargetInsertIndex] = useState<number | undefined>(undefined);
+  const [showExportModal, setShowExportModal] = useState(false);
+
+  // Undo / Redo History Stack per page
+  const [history, setHistory] = useState<{ [pageId: string]: Annotation[][] }>({});
+  const [historyIndex, setHistoryIndex] = useState<{ [pageId: string]: number }>({});
+
+  // Tool Settings
+  const [settings, setSettings] = useState<ToolSettings>({
+    activeTool: 'pen',
+    penColor: '#000000',
+    penWidth: 2,
+    highlighterColor: '#FDE047',
+    highlighterWidth: 20,
+    eraserType: 'stroke',
+    eraserWidth: 15,
+    shapeType: 'rectangle',
+    shapeStrokeColor: '#000000',
+    shapeFillColor: 'transparent',
+    shapeWidth: 2,
+    shapeIsDashed: false,
+    textColor: '#000000',
+    textSize: 18,
+    paperTemplate: 'grid',
+    lineDarkness: 40,
+    paperDarkness: 0,
+    palmRejection: true,
+    snapToStraightLine: false,
+  });
+
+  // 1. Initial Load from IndexedDB & Share URL check
+  useEffect(() => {
+    async function initDB() {
+      // Check for share payload in URL hash
+      const hash = window.location.hash;
+      if (hash && hash.includes('share=')) {
+        const match = hash.match(/share=([^&]+)/);
+        if (match && match[1]) {
+          const decoded = decodeSharePayload(match[1]);
+          if (decoded && decoded.notebook) {
+            setIsSharedViewOnly(true);
+            setNotebooks([decoded.notebook]);
+            setSections(decoded.sections);
+            setActiveNotebookId(decoded.notebook.id);
+            if (decoded.sections.length > 0) {
+              setActiveSectionId(decoded.sections[0].id);
+              if (decoded.sections[0].pages && decoded.sections[0].pages.length > 0) {
+                setActivePageId(decoded.sections[0].pages[0].id);
+              }
+            }
+            const savedSet = await loadSettings();
+            if (savedSet) setSettings(savedSet);
+            return;
+          }
+        }
+      }
+
+      const data = await seedInitialDataIfNeeded();
+      setNotebooks(data.notebooks);
+      setSections(data.sections);
+
+      if (data.notebooks.length > 0) {
+        setActiveNotebookId(data.notebooks[0].id);
+        const matchingSecs = data.sections.filter((s) => s.notebookId === data.notebooks[0].id);
+        if (matchingSecs.length > 0) {
+          setActiveSectionId(matchingSecs[0].id);
+          if (matchingSecs[0].pages && matchingSecs[0].pages.length > 0) {
+            setActivePageId(matchingSecs[0].pages[0].id);
+          }
+        }
+      }
+
+      const savedSet = await loadSettings();
+      if (savedSet) {
+        setSettings(savedSet);
+      }
+    }
+
+    initDB();
+  }, []);
+
+  // Save active notebook into user's Google Drive (Colab-style visible PDF + notebook backup)
+  const handleSaveToDrive = useCallback(async () => {
+    const currentNotebook = notebooks.find((n) => n.id === activeNotebookId);
+    if (!currentNotebook) return;
+    const matchingSections = sections.filter((s) => s.notebookId === currentNotebook.id);
+    const allPages = matchingSections.flatMap((s) => s.pages || []);
+
+    const performUpload = async (token: string) => {
+      setDriveSyncStatus('saving');
+      try {
+        const pdfBlob = await generateAnnotatedPdf(
+          allPages,
+          currentNotebook.title,
+          async (pdfId) => {
+            const item = await getPdfBuffer(pdfId);
+            return item ? item.data : null;
+          }
+        );
+        const result = await saveNotebookToGoogleDrive(token, currentNotebook, matchingSections, pdfBlob);
+        if (result.success) {
+          setDriveSyncStatus('saved');
+          if (result.webViewLink) {
+            window.open(result.webViewLink, '_blank');
+          }
+          setTimeout(() => setDriveSyncStatus('idle'), 3500);
+        } else {
+          setDriveSyncStatus('error');
+          alert(`Google Drive upload failed: ${result.error || 'Unknown error'}`);
+        }
+      } catch (err) {
+        console.error('[App] Error saving PDF to Drive:', err);
+        setDriveSyncStatus('error');
+      }
+    };
+
+    // If no token yet, prompt user with Google OAuth Token Client
+    if (!driveToken) {
+      if ((window as any).google?.accounts?.oauth2) {
+        const client = (window as any).google.accounts.oauth2.initTokenClient({
+          client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID,
+          scope: 'https://www.googleapis.com/auth/drive.file',
+          callback: async (res: any) => {
+            if (res.access_token) {
+              setDriveToken(res.access_token);
+              await performUpload(res.access_token);
+            }
+          },
+        });
+        client.requestAccessToken();
+        return;
+      }
+    }
+
+    if (driveToken) {
+      await performUpload(driveToken);
+    }
+  }, [notebooks, activeNotebookId, sections, driveToken, setDriveToken]);
+
+  // Import shared read-only notebook clone into user's local workspace
+  const handleImportSharedCopy = async () => {
+    const activeNotebook = notebooks.find((n) => n.id === activeNotebookId);
+    if (!activeNotebook) return;
+    const matchingSections = sections.filter((s) => s.notebookId === activeNotebook.id);
+
+    const newNbId = 'nb_' + Date.now();
+    const clonedNb: NotebookData = {
+      ...activeNotebook,
+      id: newNbId,
+      title: `${activeNotebook.title} (Copy)`,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const clonedSections: SectionData[] = matchingSections.map((sec) => ({
+      ...sec,
+      id: 'sec_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+      notebookId: newNbId,
+    }));
+
+    await saveNotebook(clonedNb);
+    for (const sec of clonedSections) {
+      await saveSection(sec);
+    }
+
+    window.history.replaceState(null, '', window.location.pathname);
+    setIsSharedViewOnly(false);
+    const data = await seedInitialDataIfNeeded();
+    setNotebooks(data.notebooks);
+    setSections(data.sections);
+    setActiveNotebookId(newNbId);
+  };
+
+  // Active section and page objects
+  const activeSection = sections.find((s) => s.id === activeSectionId);
+  const activeNotebook = notebooks.find((n) => n.id === activeNotebookId);
+  const activePage = activeSection?.pages?.find((p) => p.id === activePageId);
+
+  // Synchronize section updates to IndexedDB and State
+  const updateSectionInStateAndDB = (updatedSection: SectionData) => {
+    setSections((prev) =>
+      prev.map((s) => (s.id === updatedSection.id ? updatedSection : s))
+    );
+    saveSection(updatedSection);
+  };
+
+  // Auto save settings change
+  const handleUpdateSettings = (newPartial: Partial<ToolSettings>) => {
+    setSettings((prev) => {
+      const updated = { ...prev, ...newPartial };
+      saveSettings(updated);
+      return updated;
+    });
+
+    if (activeSection && activePageId) {
+      if (
+        'paperTemplate' in newPartial ||
+        'lineDarkness' in newPartial ||
+        'paperDarkness' in newPartial
+      ) {
+        const updatedPages = activeSection.pages.map((p) => {
+          if (p.id === activePageId) {
+            return {
+              ...p,
+              ...(newPartial.paperTemplate ? { paperTemplate: newPartial.paperTemplate } : {}),
+              ...(newPartial.lineDarkness !== undefined ? { lineDarkness: newPartial.lineDarkness } : {}),
+              ...(newPartial.paperDarkness !== undefined ? { paperDarkness: newPartial.paperDarkness } : {}),
+            };
+          }
+          return p;
+        });
+        updateSectionInStateAndDB({ ...activeSection, pages: updatedPages });
+      }
+    }
+  };
+
+  // Update annotations on active or target page
+  const handleUpdatePageAnnotations = (pageId: string, newAnnotations: Annotation[]) => {
+    if (!activeSection) return;
+
+    // Save history snapshot for undo/redo
+    const currHistory = history[pageId] || [];
+    const currIdx = historyIndex[pageId] ?? -1;
+
+    const pageObj = activeSection.pages.find((p) => p.id === pageId);
+    if (!pageObj) return;
+
+    const newHistory = [...currHistory.slice(0, currIdx + 1), newAnnotations];
+    setHistory((prev) => ({ ...prev, [pageId]: newHistory }));
+    setHistoryIndex((prev) => ({ ...prev, [pageId]: newHistory.length - 1 }));
+
+    // Update section pages
+    const updatedPages = activeSection.pages.map((p) =>
+      p.id === pageId ? { ...p, annotations: newAnnotations, updatedAt: Date.now() } : p
+    );
+
+    updateSectionInStateAndDB({ ...activeSection, pages: updatedPages });
+  };
+
+  // Undo / Redo handler
+  const canUndo = (historyIndex[activePageId] ?? -1) >= 0;
+  const canRedo =
+    (historyIndex[activePageId] ?? -1) < (history[activePageId]?.length || 0) - 1;
+
+  const handleUndo = () => {
+    if (!canUndo || !activePageId || !activeSection) return;
+    const currIdx = historyIndex[activePageId] ?? 0;
+    const pageHistory = history[activePageId] || [];
+
+    const prevIdx = currIdx - 1;
+    const prevAnnotations = prevIdx >= 0 ? pageHistory[prevIdx] : [];
+
+    setHistoryIndex((prev) => ({ ...prev, [activePageId]: prevIdx }));
+
+    const updatedPages = activeSection.pages.map((p) =>
+      p.id === activePageId ? { ...p, annotations: prevAnnotations } : p
+    );
+    updateSectionInStateAndDB({ ...activeSection, pages: updatedPages });
+  };
+
+  const handleRedo = () => {
+    if (!canRedo || !activePageId || !activeSection) return;
+    const currIdx = historyIndex[activePageId] ?? -1;
+    const pageHistory = history[activePageId] || [];
+
+    const nextIdx = currIdx + 1;
+    const nextAnnotations = pageHistory[nextIdx];
+
+    setHistoryIndex((prev) => ({ ...prev, [activePageId]: nextIdx }));
+
+    const updatedPages = activeSection.pages.map((p) =>
+      p.id === activePageId ? { ...p, annotations: nextAnnotations } : p
+    );
+    updateSectionInStateAndDB({ ...activeSection, pages: updatedPages });
+  };
+
+  // Keyboard Shortcuts (Must run unconditionally before early returns)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isReadMode) {
+        setIsReadMode(false);
+        return;
+      }
+
+      // Ignore if user is typing in input or textarea
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
+        return;
+      }
+
+      if (isReadMode) {
+        if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+          const pages = activeSection?.pages || [];
+          const idx = pages.findIndex((p) => p.id === activePageId);
+          if (idx < pages.length - 1) setActivePageId(pages[idx + 1].id);
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          const pages = activeSection?.pages || [];
+          const idx = pages.findIndex((p) => p.id === activePageId);
+          if (idx > 0) setActivePageId(pages[idx - 1].id);
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key.toLowerCase() === 'p') {
+        handleUpdateSettings({ activeTool: 'pen' });
+      } else if (e.key.toLowerCase() === 'h') {
+        handleUpdateSettings({ activeTool: 'highlighter' });
+      } else if (e.key.toLowerCase() === 'e') {
+        handleUpdateSettings({ activeTool: 'eraser' });
+      } else if (e.key.toLowerCase() === 's') {
+        handleUpdateSettings({ activeTool: 'shape' });
+      } else if (e.key.toLowerCase() === 't') {
+        handleUpdateSettings({ activeTool: 'text' });
+      } else if (e.key.toLowerCase() === 'z') {
+        handleUpdateSettings({ activeTool: 'pan' });
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleUndo, handleRedo, isReadMode, activeSection, activePageId]);
+
+  if (isLoading) {
+    return (
+      <div className="h-screen w-screen flex flex-col items-center justify-center bg-slate-950 text-slate-300 gap-4">
+        <Loader2 className="w-8 h-8 animate-spin text-purple-400" />
+        <p className="text-sm text-slate-400">Loading your workspace...</p>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated && !isSharedViewOnly) {
+    return <LoginPage />;
+  }
+
+  // Clear all annotations on active page
+  const handleClearPageAnnotations = () => {
+    if (!activePageId) return;
+    if (confirm('Clear all drawings and annotations on this page?')) {
+      handleUpdatePageAnnotations(activePageId, []);
+    }
+  };
+
+  // Notebook operations
+  const handleCreateNotebook = async (title: string, color: string) => {
+    const newNb: NotebookData = {
+      id: `nb_${Date.now()}`,
+      title,
+      color,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const defaultSec: SectionData = {
+      id: `sec_${Date.now()}`,
+      notebookId: newNb.id,
+      title: 'General Notes',
+      color: color,
+      order: 0,
+      pages: [
+        {
+          id: `pg_${Date.now()}`,
+          title: 'Page 1',
+          order: 0,
+          paperTemplate: 'grid',
+          annotations: [],
+          width: 850,
+          height: 1100,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+    };
+
+    await saveNotebook(newNb);
+    await saveSection(defaultSec);
+
+    setNotebooks((prev) => [...prev, newNb]);
+    setSections((prev) => [...prev, defaultSec]);
+    setActiveNotebookId(newNb.id);
+    setActiveSectionId(defaultSec.id);
+    setActivePageId(defaultSec.pages[0].id);
+  };
+
+  const handleRenameNotebook = async (id: string, newTitle: string) => {
+    const target = notebooks.find((n) => n.id === id);
+    if (!target || !newTitle.trim()) return;
+
+    const updated = { ...target, title: newTitle.trim(), updatedAt: Date.now() };
+    await saveNotebook(updated);
+    setNotebooks((prev) => prev.map((n) => (n.id === id ? updated : n)));
+  };
+
+  const handleDeleteNotebook = async (id: string) => {
+    await deleteNotebookFromDB(id);
+    const remaining = notebooks.filter((n) => n.id !== id);
+    setNotebooks(remaining);
+
+    if (remaining.length === 0) {
+      await handleCreateNotebook('My Notebook', '#7C3AED');
+    } else if (activeNotebookId === id) {
+      const nextNb = remaining[0];
+      setActiveNotebookId(nextNb.id);
+      const firstSec = sections.find((s) => s.notebookId === nextNb.id);
+      if (firstSec) {
+        setActiveSectionId(firstSec.id);
+        if (firstSec.pages.length > 0) {
+          setActivePageId(firstSec.pages[0].id);
+        }
+      }
+    }
+  };
+
+  // Section operations
+  const handleCreateSection = async (notebookId: string, title: string, color: string) => {
+    const newSec: SectionData = {
+      id: `sec_${Date.now()}`,
+      notebookId,
+      title,
+      color,
+      order: sections.filter((s) => s.notebookId === notebookId).length,
+      pages: [
+        {
+          id: `pg_${Date.now()}`,
+          title: 'Page 1',
+          order: 0,
+          paperTemplate: settings.paperTemplate || 'grid',
+          annotations: [],
+          width: 850,
+          height: 1100,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+    };
+
+    await saveSection(newSec);
+    setSections((prev) => [...prev, newSec]);
+    setActiveSectionId(newSec.id);
+    setActivePageId(newSec.pages[0].id);
+  };
+
+  // Page Operations & Page Inserter Logic
+  const handleCreatePage = (sectionId: string, title: string) => {
+    const sec = sections.find((s) => s.id === sectionId);
+    if (!sec) return;
+
+    const newPg: PageData = {
+      id: `pg_${Date.now()}`,
+      title,
+      order: sec.pages.length,
+      paperTemplate: settings.paperTemplate || 'grid',
+      annotations: [],
+      width: 850,
+      height: 1100,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const updatedPages = [...sec.pages, newPg];
+    updateSectionInStateAndDB({ ...sec, pages: updatedPages });
+    setActivePageId(newPg.id);
+  };
+
+  // Insert page at specific index (between existing pages!)
+  const handleInsertPageAt = (index: number, title: string, template: PaperTemplate) => {
+    if (!activeSection) return;
+
+    const newPg: PageData = {
+      id: `pg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      title,
+      order: index,
+      paperTemplate: template,
+      annotations: [],
+      width: 850,
+      height: 1100,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const existing = [...activeSection.pages];
+    existing.splice(index, 0, newPg);
+
+    // Re-index orders
+    const reindexed = existing.map((p, idx) => ({ ...p, order: idx }));
+    updateSectionInStateAndDB({ ...activeSection, pages: reindexed });
+    setActivePageId(newPg.id);
+  };
+
+  // Duplicate Page
+  const handleDuplicatePage = (index: number) => {
+    if (!activeSection) return;
+    const target = activeSection.pages[index];
+    if (!target) return;
+
+    const dupPg: PageData = {
+      ...target,
+      id: `pg_dup_${Date.now()}`,
+      title: `${target.title} (Copy)`,
+      order: index + 1,
+      annotations: JSON.parse(JSON.stringify(target.annotations)),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const existing = [...activeSection.pages];
+    existing.splice(index + 1, 0, dupPg);
+    const reindexed = existing.map((p, idx) => ({ ...p, order: idx }));
+
+    updateSectionInStateAndDB({ ...activeSection, pages: reindexed });
+    setActivePageId(dupPg.id);
+  };
+
+  // Move / Reorder Page
+  const handleMovePage = (fromIndex: number, toIndex: number) => {
+    if (!activeSection) return;
+    const existing = [...activeSection.pages];
+    const [moved] = existing.splice(fromIndex, 1);
+    existing.splice(toIndex, 0, moved);
+
+    const reindexed = existing.map((p, idx) => ({ ...p, order: idx }));
+    updateSectionInStateAndDB({ ...activeSection, pages: reindexed });
+  };
+
+  // Delete Page
+  const handleDeletePage = (sectionId: string, pageId: string) => {
+    const sec = sections.find((s) => s.id === sectionId);
+    if (!sec || sec.pages.length <= 1) return;
+
+    const filtered = sec.pages.filter((p) => p.id !== pageId);
+    updateSectionInStateAndDB({ ...sec, pages: filtered });
+
+    if (activePageId === pageId) {
+      setActivePageId(filtered[0].id);
+    }
+  };
+
+  const handleInsertTable = (rows: number, cols: number) => {
+    if (!activePage) return;
+
+    const defaultWidth = 360;
+    const defaultHeight = 180;
+    const colWidths = Array(cols).fill(Math.round(defaultWidth / cols));
+    const rowHeights = Array(rows).fill(Math.round(defaultHeight / rows));
+
+    const newTable: TableAnnotation = {
+      id: `table_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      type: 'table',
+      x: 100,
+      y: 120,
+      width: defaultWidth,
+      height: defaultHeight,
+      rows,
+      cols,
+      colWidths,
+      rowHeights,
+      color: '#334155',
+      fillColor: 'rgba(255, 255, 255, 0.95)',
+      strokeWidth: 1.5,
+      cellsData: {},
+    };
+
+    handleUpdatePageAnnotations(activePage.id, [...activePage.annotations, newTable]);
+  };
+
+  const handleInsertImage = (dataUrl: string) => {
+    if (!activePage) return;
+
+    const img = new Image();
+    img.onload = () => {
+      const naturalWidth = img.naturalWidth || 300;
+      const naturalHeight = img.naturalHeight || 300;
+      const maxDim = 320;
+      let w = naturalWidth;
+      let h = naturalHeight;
+      if (w > maxDim || h > maxDim) {
+        if (w > h) {
+          h = (maxDim / w) * h;
+          w = maxDim;
+        } else {
+          w = (maxDim / h) * w;
+          h = maxDim;
+        }
+      }
+
+      const newImage: ImageAnnotation = {
+        id: `img_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        type: 'image',
+        dataUrl,
+        x: 80,
+        y: 100,
+        width: Math.round(w),
+        height: Math.round(h),
+      };
+
+      handleUpdatePageAnnotations(activePage.id, [...activePage.annotations, newImage]);
+    };
+    img.src = dataUrl;
+  };
+
+  // PDF Import Success Handler
+  const handlePdfImportSuccess = (
+    pdfId: string,
+    filename: string,
+    pageCount: number,
+    insertAtIndex?: number
+  ) => {
+    if (!activeSection) return;
+
+    const pdfPages: PageData[] = [];
+    const baseTitle = filename.replace(/\.pdf$/i, '');
+
+    for (let i = 1; i <= pageCount; i++) {
+      pdfPages.push({
+        id: `pg_pdf_${pdfId}_${i}`,
+        title: `${baseTitle} - Page ${i}`,
+        order: i - 1,
+        paperTemplate: 'blank',
+        pdfId,
+        pdfPageNumber: i,
+        annotations: [],
+        width: 850,
+        height: 1100,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+    }
+
+    const existing = [...activeSection.pages];
+    const targetIdx = insertAtIndex !== undefined ? insertAtIndex : existing.length;
+
+    existing.splice(targetIdx, 0, ...pdfPages);
+    const reindexed = existing.map((p, idx) => ({ ...p, order: idx }));
+
+    updateSectionInStateAndDB({ ...activeSection, pages: reindexed });
+    setActivePageId(pdfPages[0].id);
+    setViewMode('continuous');
+  };
+
+
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden font-sans relative">
+      {/* Read / Projector Mode Floating Presenter Bar */}
+      {isReadMode && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 text-white backdrop-blur-md px-4 py-2 rounded-full shadow-2xl border border-slate-700/80 flex items-center space-x-4 select-none animate-in fade-in slide-in-from-top-4">
+          <div className="flex items-center space-x-2 text-amber-400 font-bold text-xs">
+            <Tv className="w-4 h-4 animate-pulse" />
+            <span>Projector Read Mode</span>
+          </div>
+          <div className="h-4 w-px bg-slate-700" />
+          <div className="flex items-center space-x-1.5 text-xs font-semibold">
+            <button
+              onClick={() => {
+                const pages = activeSection?.pages || [];
+                const idx = pages.findIndex((p) => p.id === activePageId);
+                if (idx > 0) setActivePageId(pages[idx - 1].id);
+              }}
+              className="p-1 hover:bg-slate-800 rounded-md transition-colors text-purple-300"
+              title="Previous Page (Left Arrow)"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <span className="font-mono text-slate-300 px-1">
+              Page {activeSection?.pages ? Math.max(1, activeSection.pages.findIndex((p) => p.id === activePageId) + 1) : 1} of {activeSection?.pages?.length || 1}
+            </span>
+            <button
+              onClick={() => {
+                const pages = activeSection?.pages || [];
+                const idx = pages.findIndex((p) => p.id === activePageId);
+                if (idx < pages.length - 1) setActivePageId(pages[idx + 1].id);
+              }}
+              className="p-1 hover:bg-slate-800 rounded-md transition-colors text-purple-300"
+              title="Next Page (Right Arrow)"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="h-4 w-px bg-slate-700" />
+          <div className="flex items-center space-x-1">
+            <button
+              onClick={() => setZoomScale((z) => Math.max(0.4, z - 0.15))}
+              className="p-1 hover:bg-slate-800 rounded-md text-slate-300"
+              title="Zoom Out"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <span className="text-xs font-mono w-10 text-center">{Math.round(zoomScale * 100)}%</span>
+            <button
+              onClick={() => setZoomScale((z) => Math.min(3.0, z + 0.15))}
+              className="p-1 hover:bg-slate-800 rounded-md text-slate-300"
+              title="Zoom In"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="h-4 w-px bg-slate-700" />
+          <button
+            onClick={() => setIsReadMode(false)}
+            className="flex items-center space-x-1.5 px-3 py-1 bg-red-600 hover:bg-red-500 text-white font-bold text-xs rounded-full shadow-xs transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>Exit (Esc)</span>
+          </button>
+        </div>
+      )}
+
+      {/* Top Header Navigation */}
+      {!isReadMode && (
+        <HeaderBar
+          notebook={activeNotebook}
+          section={activeSection}
+          page={activePage}
+          viewMode={viewMode}
+          onSetViewMode={setViewMode}
+          zoomScale={zoomScale}
+          onZoomIn={() => setZoomScale((z) => Math.min(3.0, z + 0.15))}
+          onZoomOut={() => setZoomScale((z) => Math.max(0.3, z - 0.15))}
+          onZoomReset={() => setZoomScale(1.0)}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+          onOpenImportPdfModal={() => {
+            setImportTargetInsertIndex(undefined);
+            setShowImportPdfModal(true);
+          }}
+          onOpenPageManager={() => setShowPageManager(true)}
+          onOpenExportModal={() => setShowExportModal(true)}
+          onToggleReadMode={() => setIsReadMode(true)}
+          totalPages={activeSection?.pages?.length || 0}
+          currentPageIndex={
+            activeSection?.pages
+              ? Math.max(1, activeSection.pages.findIndex((p) => p.id === activePageId) + 1)
+              : 1
+          }
+          user={user}
+          onLogout={logout}
+          onOpenShareModal={() => setShowShareModal(true)}
+          onSaveToDrive={user?.isGuest || user?.id === 'usr_guest' || user?.credential === 'guest_token' ? undefined : handleSaveToDrive}
+          driveSyncStatus={driveSyncStatus}
+          isReadOnly={isSharedViewOnly}
+        />
+      )}
+
+      {/* Shared Notebook View-Only Banner */}
+      {isSharedViewOnly && (
+        <div className="bg-emerald-950 text-emerald-100 border-b border-emerald-800 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shadow-md z-30 select-none">
+          <div className="flex items-center space-x-2">
+            <Eye className="w-4 h-4 text-emerald-300" />
+            <span className="font-bold text-white">Shared Notebook (View Only)</span>
+            <span className="text-emerald-200 hidden sm:inline">
+              • Viewing notebook progress & annotations
+            </span>
+          </div>
+          <button
+            onClick={handleImportSharedCopy}
+            className="px-3 py-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg shadow-xs transition-colors"
+          >
+            Import Copy to My Workspace
+          </button>
+        </div>
+      )}
+
+      {/* Stylus Annotation Controls Toolbar */}
+      {!isReadMode && (
+        <StylusToolbar
+          settings={settings}
+          onUpdateSettings={handleUpdateSettings}
+          onClearPageAnnotations={handleClearPageAnnotations}
+          undo={handleUndo}
+          redo={handleRedo}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onInsertTable={handleInsertTable}
+          onInsertImage={handleInsertImage}
+          onToggleReadMode={() => setIsReadMode(true)}
+        />
+      )}
+
+      {/* Main Container Layout */}
+      <div className="flex-1 flex overflow-hidden relative">
+        {/* Navigation Sidebar */}
+        {!isReadMode && (
+          <Sidebar
+            notebooks={notebooks}
+            sections={sections}
+            activeNotebookId={activeNotebookId}
+            activeSectionId={activeSectionId}
+            activePageId={activePageId}
+            onSelectNotebook={(id) => {
+              setActiveNotebookId(id);
+              const matchingSecs = sections.filter((s) => s.notebookId === id);
+              if (matchingSecs.length > 0) {
+                setActiveSectionId(matchingSecs[0].id);
+                if (matchingSecs[0].pages?.length > 0) {
+                  setActivePageId(matchingSecs[0].pages[0].id);
+                }
+              }
+            }}
+            onSelectSection={(id) => {
+              setActiveSectionId(id);
+              const sec = sections.find((s) => s.id === id);
+              if (sec && sec.pages?.length > 0) {
+                setActivePageId(sec.pages[0].id);
+              }
+            }}
+            onSelectPage={setActivePageId}
+            onCreateNotebook={handleCreateNotebook}
+            onRenameNotebook={handleRenameNotebook}
+            onCreateSection={handleCreateSection}
+            onCreatePage={handleCreatePage}
+            onDeleteNotebook={handleDeleteNotebook}
+            onDeleteSection={async (id) => {
+              await deleteSectionFromDB(id);
+              setSections((prev) => prev.filter((s) => s.id !== id));
+            }}
+            onDeletePage={handleDeletePage}
+            onOpenImportPdfModal={() => {
+              setImportTargetInsertIndex(undefined);
+              setShowImportPdfModal(true);
+            }}
+            onOpenPageManager={() => setShowPageManager(true)}
+            isOpen={isSidebarOpen}
+            onClose={() => setIsSidebarOpen(false)}
+          />
+        )}
+
+        {/* Central Workspace Canvas View */}
+        <main className="flex-1 bg-slate-200 dark:bg-slate-900 overflow-auto relative scrollbar-thin">
+          {activeSection && (
+            <ContinuousDocumentView
+              pages={activeSection.pages}
+              settings={settings}
+              zoomScale={zoomScale}
+              activePageId={activePageId}
+              isReadMode={isReadMode}
+              onSelectPage={setActivePageId}
+              onUpdatePageAnnotations={handleUpdatePageAnnotations}
+              onInsertPageAt={handleInsertPageAt}
+              onOpenImportPdfForInsert={(idx) => {
+                setImportTargetInsertIndex(idx);
+                setShowImportPdfModal(true);
+              }}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Page Manager & Page Inserter Modal */}
+      {activeSection && (
+        <PageManagerModal
+          pages={activeSection.pages}
+          activePageId={activePageId}
+          onSelectPage={setActivePageId}
+          onInsertPageAt={handleInsertPageAt}
+          onDuplicatePage={handleDuplicatePage}
+          onMovePage={handleMovePage}
+          onDeletePage={(pgId) => handleDeletePage(activeSection.id, pgId)}
+          onOpenImportPdfModalForInsert={(idx) => {
+            setImportTargetInsertIndex(idx);
+            setShowImportPdfModal(true);
+          }}
+          isOpen={showPageManager}
+          onClose={() => setShowPageManager(false)}
+        />
+      )}
+
+      {/* PDF Import Modal */}
+      <ImportPdfModal
+        isOpen={showImportPdfModal}
+        onClose={() => {
+          setShowImportPdfModal(false);
+          setImportTargetInsertIndex(undefined);
+        }}
+        onImportSuccess={handlePdfImportSuccess}
+        targetInsertIndex={importTargetInsertIndex}
+      />
+
+      {/* Export / Download Modal */}
+      {activeSection && activePage && activeNotebook && (
+        <ExportModal
+          pages={activeSection.pages}
+          activePage={activePage}
+          notebook={activeNotebook}
+          isOpen={showExportModal}
+          onClose={() => setShowExportModal(false)}
+        />
+      )}
+
+      {/* Share Notebook Modal */}
+      <ShareModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        notebook={activeNotebook}
+        sections={sections}
+      />
+    </div>
+  );
+}
